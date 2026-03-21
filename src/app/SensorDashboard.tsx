@@ -58,53 +58,52 @@ const LiveSensorDashboard = () => {
     return avg;
   };
 
-  useEffect(() => {
-    let timeInterval: NodeJS.Timeout;
-    
-    if (isConnected && isRecording && startTimeRef.current) {
-      // Log initial values when recording starts
-      console.log(`🔴 Recording started with initial values:`, {
+  // Add this ref near your other refs
+const timeIntervalRef = useRef<NodeJS.Timeout | null>(null);
+
+// Replace the existing interval useEffect
+useEffect(() => {
+  if (timeIntervalRef.current) {
+    clearInterval(timeIntervalRef.current);
+    timeIntervalRef.current = null;
+  }
+
+  if (isConnected && isRecording && startTimeRef.current) {
+    let tickCount = 0;
+
+    timeIntervalRef.current = setInterval(() => {
+      const currentTime = (Date.now() - startTimeRef.current!) / 1000;
+      tickCount++;
+
+      const timeFromStart = currentTime.toFixed(3);
+      const dataPoint: SensorData = {
+        timestamp: timeFromStart,
         weight: currentWeightRef.current,
         avgWeight: avgWeightRef.current,
         psi: currentPsiRef.current,
-        avgPsi: avgPsiRef.current
-      });
-      
-      // Update elapsed time and record data every 20ms (50 points per second)
-      timeInterval = setInterval(() => {
-        const currentTime = (Date.now() - startTimeRef.current!) / 1000;
-        setElapsedTime(currentTime);
-        
-        // Create and store data point with more precise timestamp
-        const timeFromStart = currentTime.toFixed(3); // 3 decimal places instead of 1
-        
-        // Create data point and log it
-        const dataPoint: SensorData = {
-          timestamp: timeFromStart,
-          weight: currentWeightRef.current,
-          avgWeight: avgWeightRef.current,
-          psi: currentPsiRef.current,
-          avgPsi: avgPsiRef.current,
-          currentTime: timeFromStart
-        };
-        
-        // Only log every 1 second to avoid console spam
-        if (Math.round(currentTime) !== Math.round(currentTime - 0.02)) {
-          console.log(`📝 Data at ${timeFromStart}s:`, {
-            weight: dataPoint.weight.toFixed(6),
-            psi: dataPoint.psi.toFixed(2)
-          });
-        }
-        
-        recordedDataRef.current.push(dataPoint);
-        setSerialData([...recordedDataRef.current]);
-      }, 20); // Reduced from 100ms to 20ms for more data points
-    }
+        avgPsi: avgPsiRef.current,
+        currentTime: timeFromStart
+      };
 
-    return () => {
-      if (timeInterval) clearInterval(timeInterval);
-    };
-  }, [isConnected, isRecording]);
+      // Always record the data point at full 50Hz
+      recordedDataRef.current.push(dataPoint);
+
+      // Only update the UI every 5 ticks (100ms / 10Hz)
+      // This prevents React from being overwhelmed
+      if (tickCount % 5 === 0) {
+        setElapsedTime(currentTime);
+        setSerialData([...recordedDataRef.current]);
+      }
+    }, 20);
+  }
+
+  return () => {
+    if (timeIntervalRef.current) {
+      clearInterval(timeIntervalRef.current);
+      timeIntervalRef.current = null;
+    }
+  };
+}, [isConnected, isRecording]);
 
   const handlePortConnection = async () => {
     try {
@@ -229,21 +228,25 @@ const LiveSensorDashboard = () => {
             }
           }
         } catch (readError) {
-          console.error('Read operation error:', readError);
-          
-          // Attempt to recover from transient errors
-          if (readError.name === 'FramingError' && retryCount < MAX_RETRIES) {
-            console.log(`Retrying after framing error (${retryCount + 1}/${MAX_RETRIES})...`);
-            retryCount++;
-            
-            // Small delay before retry
-            await new Promise(resolve => setTimeout(resolve, 500));
-            continue;
-          }
-          
-          // If we can't recover, rethrow to be caught by outer try/catch
-          throw readError;
-        }
+  console.error('Read operation error:', readError);
+  
+  // Handle break signal (Arduino reset or disconnect)
+  if (readError.name === 'BreakError') {
+    console.log('Break signal received — Arduino may have reset. Waiting to recover...');
+    await new Promise(resolve => setTimeout(resolve, 1000)); // wait 1 second
+    continue; // try to keep reading
+  }
+  
+  // Your existing FramingError handler
+  if (readError.name === 'FramingError' && retryCount < MAX_RETRIES) {
+    console.log(`Retrying after framing error (${retryCount + 1}/${MAX_RETRIES})...`);
+    retryCount++;
+    await new Promise(resolve => setTimeout(resolve, 500));
+    continue;
+  }
+  
+  throw readError;
+}
       }
     } catch (err) {
       console.error('Serial read error:', err);

@@ -26,30 +26,38 @@ const SensorStats: React.FC<SensorStatsProps> = ({
     duration: 0
   });
 
-  // Reset stats when recording starts
-  useEffect(() => {
-    if (isRecording) {
-      setStats({
-        maxWeight: currentWeight,
-        maxPsi: currentPsi,
-        duration: 0
-      });
-    }
-  }, [isRecording, currentWeight, currentPsi]);
+  // Replace both useEffects in SensorStats with this:
 
-  // Update stats during recording
-  useEffect(() => {
-    if (isRecording) {
-      // Only update if we have valid current values
-      if (typeof currentWeight === 'number' && !isNaN(currentWeight)) {
-        setStats(prev => ({
-          maxWeight: Math.max(prev.maxWeight, currentWeight),
-          maxPsi: Math.max(prev.maxPsi, currentPsi || 0),
-          duration: data && data.length > 0 ? parseFloat(data[data.length - 1].timestamp) : 0
-        }));
-      }
-    }
-  }, [currentWeight, currentPsi, data, isRecording]);
+// Reset stats when recording starts
+useEffect(() => {
+  if (isRecording) {
+    setStats({
+      maxWeight: currentWeight,
+      maxPsi: currentPsi,
+      duration: 0
+    });
+  }
+}, [isRecording]); // intentionally omit currentWeight/currentPsi here — we only want reset on start
+
+// Update max values during recording
+useEffect(() => {
+  if (!isRecording) return;
+  if (typeof currentWeight !== 'number' || isNaN(currentWeight)) return;
+
+  setStats(prev => ({
+    maxWeight: Math.max(prev.maxWeight, currentWeight),
+    maxPsi: Math.max(prev.maxPsi, currentPsi || 0),
+    duration: prev.duration // duration handled separately below
+  }));
+}, [currentWeight, currentPsi, isRecording]);
+
+// Update duration separately — keyed off data.length not the array reference
+const dataLength = data?.length ?? 0;
+useEffect(() => {
+  if (!isRecording || dataLength === 0) return;
+  const lastTimestamp = parseFloat(data[dataLength - 1].timestamp);
+  setStats(prev => ({ ...prev, duration: lastTimestamp }));
+}, [dataLength, isRecording]); // dataLength is a number, stable primitive
 
   // Ensure safe values for display
   const safeCurrentWeight = typeof currentWeight === 'number' && !isNaN(currentWeight) 
