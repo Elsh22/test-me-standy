@@ -5,112 +5,201 @@ import SensorControls from './SensorControls';
 import SensorStats from './SensorStats';
 import SensorGraph from './SensorGraph';
 import PsiGraph from './PsiGraph';
+import TemperatureGraph from './Temperaturegraph';
 
 const LiveSensorDashboard = () => {
-  // Original state
-  const [serialData, setSerialData] = useState<SensorData[]>([]);
-  const [isRecording, setIsRecording] = useState(false);
-  const [isConnected, setIsConnected] = useState(false);
-  const [error, setError] = useState('');
-  const [port, setPort] = useState<SerialPort | null>(null);
-  
-  // Weight and time state
+  const [serialData, setSerialData]     = useState<SensorData[]>([]);
+  const [isRecording, setIsRecording]   = useState(false);
+  const [isConnected, setIsConnected]   = useState(false);
+  const [error, setError]               = useState('');
+  const [port, setPort]                 = useState<SerialPort | null>(null);
+  const [elapsedTime, setElapsedTime]   = useState(0);
+
+  // ── Horizontal load cell ──────────────────────────────────────────────────
   const [currentWeight, setCurrentWeight] = useState(0);
-  const [avgWeight, setAvgWeight] = useState(0);
-  const [elapsedTime, setElapsedTime] = useState(0);
-  
-  // PSI state
+  const [avgWeight,     setAvgWeight]     = useState(0);
+  const currentWeightRef = useRef(0);
+  const avgWeightRef     = useRef(0);
+
+  // ── Z-axis load cells ─────────────────────────────────────────────────────
+  const [currentZLoad0, setCurrentZLoad0] = useState(0);
+  const [avgZLoad0,     setAvgZLoad0]     = useState(0);
+  const [currentZLoad1, setCurrentZLoad1] = useState(0);
+  const [avgZLoad1,     setAvgZLoad1]     = useState(0);
+  const zLoad0Ref    = useRef(0);
+  const avgZLoad0Ref = useRef(0);
+  const zLoad1Ref    = useRef(0);
+  const avgZLoad1Ref = useRef(0);
+
+  // ── Pressure sensor ───────────────────────────────────────────────────────
   const [currentPsi, setCurrentPsi] = useState(0);
-  const [avgPsi, setAvgPsi] = useState(0);
-  
-  // Refs
-  const startTimeRef = useRef<number | null>(null);
-  const currentWeightRef = useRef<number>(0);
-  const avgWeightRef = useRef<number>(0);
-  const currentPsiRef = useRef<number>(0);
-  const avgPsiRef = useRef<number>(0);
-  const recordedDataRef = useRef<SensorData[]>([]);
-  const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  
-  // For PSI averaging
+  const [avgPsi,     setAvgPsi]     = useState(0);
+  const currentPsiRef = useRef(0);
+  const avgPsiRef     = useRef(0);
   const psiReadingsRef = useRef<number[]>([]);
   const PSI_WINDOW_SIZE = 10;
-  
-  // Tab selection state
-  const [activeTab, setActiveTab] = useState<'force' | 'pressure' | 'both'>('both');
 
-  // Calculate the average PSI from recent readings
+  // ── Thermocouples ─────────────────────────────────────────────────────────
+  const [currentTemp1, setCurrentTemp1] = useState(0);
+  const [currentTemp2, setCurrentTemp2] = useState(0);
+  const [currentTemp3, setCurrentTemp3] = useState(0);
+  const [coldJunction1, setColdJunction1] = useState(0);
+  const [coldJunction2, setColdJunction2] = useState(0);
+  const [coldJunction3, setColdJunction3] = useState(0);
+  const temp1Ref = useRef(0);
+  const temp2Ref = useRef(0);
+  const temp3Ref = useRef(0);
+  const cold1Ref = useRef(0);
+  const cold2Ref = useRef(0);
+  const cold3Ref = useRef(0);
+
+  // ── Recording ─────────────────────────────────────────────────────────────
+  const startTimeRef      = useRef<number | null>(null);
+  const recordedDataRef   = useRef<SensorData[]>([]);
+  const timeIntervalRef   = useRef<NodeJS.Timeout | null>(null);
+  const reconnectTimeout  = useRef<NodeJS.Timeout | null>(null);
+
+  // ── Tab ───────────────────────────────────────────────────────────────────
+  const [activeTab, setActiveTab] = useState<'force' | 'pressure' | 'temperature' | 'both'>('both');
+
+  // ── PSI average ───────────────────────────────────────────────────────────
   const calculateAvgPsi = (newPsi: number) => {
-    // Add new reading to array
     psiReadingsRef.current.push(newPsi);
-    
-    // Keep only the most recent readings
-    if (psiReadingsRef.current.length > PSI_WINDOW_SIZE) {
+    if (psiReadingsRef.current.length > PSI_WINDOW_SIZE)
       psiReadingsRef.current.shift();
-    }
-    
-    // Calculate average
-    const sum = psiReadingsRef.current.reduce((acc, val) => acc + val, 0);
-    const avg = sum / psiReadingsRef.current.length;
-    
+    const avg = psiReadingsRef.current.reduce((a, v) => a + v, 0) / psiReadingsRef.current.length;
     setAvgPsi(avg);
     avgPsiRef.current = avg;
     return avg;
   };
 
-  // Add this ref near your other refs
-const timeIntervalRef = useRef<NodeJS.Timeout | null>(null);
-
-// Replace the existing interval useEffect
-useEffect(() => {
-  if (timeIntervalRef.current) {
-    clearInterval(timeIntervalRef.current);
-    timeIntervalRef.current = null;
-  }
-
-  if (isConnected && isRecording && startTimeRef.current) {
-    let tickCount = 0;
-
-    timeIntervalRef.current = setInterval(() => {
-      const currentTime = (Date.now() - startTimeRef.current!) / 1000;
-      tickCount++;
-
-      const timeFromStart = currentTime.toFixed(3);
-      const dataPoint: SensorData = {
-        timestamp: timeFromStart,
-        weight: currentWeightRef.current,
-        avgWeight: avgWeightRef.current,
-        psi: currentPsiRef.current,
-        avgPsi: avgPsiRef.current,
-        currentTime: timeFromStart
-      };
-
-      // Always record the data point at full 50Hz
-      recordedDataRef.current.push(dataPoint);
-
-      // Only update the UI every 5 ticks (100ms / 10Hz)
-      // This prevents React from being overwhelmed
-      if (tickCount % 5 === 0) {
-        setElapsedTime(currentTime);
-        setSerialData([...recordedDataRef.current]);
-      }
-    }, 20);
-  }
-
-  return () => {
+  // ── Recording interval ────────────────────────────────────────────────────
+  useEffect(() => {
     if (timeIntervalRef.current) {
       clearInterval(timeIntervalRef.current);
       timeIntervalRef.current = null;
     }
-  };
-}, [isConnected, isRecording]);
 
+    if (isConnected && isRecording && startTimeRef.current) {
+      let tick = 0;
+      timeIntervalRef.current = setInterval(() => {
+        const t = (Date.now() - startTimeRef.current!) / 1000;
+        tick++;
+
+        const point: SensorData = {
+          timestamp:  t.toFixed(3),
+          currentTime: t.toFixed(3),
+          weight:     currentWeightRef.current,
+          avgWeight:  avgWeightRef.current,
+          zLoad0:     zLoad0Ref.current,
+          avgZLoad0:  avgZLoad0Ref.current,
+          zLoad1:     zLoad1Ref.current,
+          avgZLoad1:  avgZLoad1Ref.current,
+          psi:        currentPsiRef.current,
+          avgPsi:     avgPsiRef.current,
+          temp1:      temp1Ref.current,
+          temp2:      temp2Ref.current,
+          temp3:      temp3Ref.current,
+          coldJunction1: cold1Ref.current,
+          coldJunction2: cold2Ref.current,
+          coldJunction3: cold3Ref.current,
+        };
+
+        recordedDataRef.current.push(point);
+
+        if (tick % 5 === 0) {
+          setElapsedTime(t);
+          setSerialData([...recordedDataRef.current]);
+        }
+      }, 20);
+    }
+
+    return () => {
+      if (timeIntervalRef.current) clearInterval(timeIntervalRef.current);
+    };
+  }, [isConnected, isRecording]);
+
+  // ── Parse incoming serial lines ───────────────────────────────────────────
+  const processSerialLine = (line: string) => {
+    // --- Horizontal load cell ---
+    // "Current Weight: 1.23"
+    if (line.includes('Current Weight:')) {
+      const m = line.match(/Current Weight:\s*([\d.-]+)/i);
+      if (m) {
+        const v = parseFloat(m[1]);
+        if (!isNaN(v)) { setCurrentWeight(v); currentWeightRef.current = v; }
+      }
+    }
+    // "\tAvgWeight: 1.22"
+    if (line.includes('AvgWeight:')) {
+      const m = line.match(/AvgWeight:\s*([\d.-]+)/i);
+      if (m) {
+        const v = parseFloat(m[1]);
+        if (!isNaN(v)) { setAvgWeight(v); avgWeightRef.current = v; }
+      }
+    }
+
+    // --- Z-axis load cells ---
+    // "ZLoad0: Raw: 1.23 | Avg: 1.20"
+    // "ZLoad1: Raw: 4.56 | Avg: 4.50"
+    const zMatch = line.match(/ZLoad([01]):\s*Raw:\s*([\d.-]+)\s*\|\s*Avg:\s*([\d.-]+)/i);
+    if (zMatch) {
+      const idx = parseInt(zMatch[1]);
+      const raw = parseFloat(zMatch[2]);
+      const avg = parseFloat(zMatch[3]);
+      if (!isNaN(raw) && !isNaN(avg)) {
+        if (idx === 0) {
+          setCurrentZLoad0(raw); zLoad0Ref.current = raw;
+          setAvgZLoad0(avg);     avgZLoad0Ref.current = avg;
+        } else {
+          setCurrentZLoad1(raw); zLoad1Ref.current = raw;
+          setAvgZLoad1(avg);     avgZLoad1Ref.current = avg;
+        }
+      }
+    }
+
+    // --- Thermocouples ---
+    // "Sensor 1  Hot: 25.50 C  |  Cold junction: 23.10 C"
+    const tempMatch = line.match(/Sensor\s+(\d+)\s+Hot:\s*([\d.-]+)\s*C\s*\|\s*Cold junction:\s*([\d.-]+)\s*C/i);
+    if (tempMatch) {
+      const idx  = parseInt(tempMatch[1]);
+      const hot  = parseFloat(tempMatch[2]);
+      const cold = parseFloat(tempMatch[3]);
+      if (!isNaN(hot) && !isNaN(cold)) {
+        if (idx === 1) { setCurrentTemp1(hot); temp1Ref.current = hot; setColdJunction1(cold); cold1Ref.current = cold; }
+        if (idx === 2) { setCurrentTemp2(hot); temp2Ref.current = hot; setColdJunction2(cold); cold2Ref.current = cold; }
+        if (idx === 3) { setCurrentTemp3(hot); temp3Ref.current = hot; setColdJunction3(cold); cold3Ref.current = cold; }
+      }
+    }
+
+    // --- Pressure sensor (current → PSI) ---
+    if (line.includes('Psi:')) {
+      const m = line.match(/Psi:\s*([\d.-]+)/i);
+      if (m) {
+        const v = parseFloat(m[1]);
+        if (!isNaN(v)) {
+          setCurrentPsi(v); currentPsiRef.current = v;
+          calculateAvgPsi(v);
+        }
+      }
+    } else if (line.includes('Current:')) {
+      const m = line.match(/Current:\s*([\d.-]+)/i);
+      if (m) {
+        const current = parseFloat(m[1]);
+        if (!isNaN(current)) {
+          const psi = Math.max(0, (62.50 * current) - 255);
+          setCurrentPsi(psi); currentPsiRef.current = psi;
+          calculateAvgPsi(psi);
+        }
+      }
+    }
+  };
+
+  // ── Serial connection ─────────────────────────────────────────────────────
   const handlePortConnection = async () => {
     try {
       const selectedPort = await navigator.serial.requestPort();
-      await selectedPort.open({ 
-        baudRate: 115200,  // Match Arduino's baud rate of 115200
-      });
+      await selectedPort.open({ baudRate: 115200 });
       setPort(selectedPort);
       setIsConnected(true);
       setError('');
@@ -121,480 +210,296 @@ useEffect(() => {
     }
   };
 
-  const processSerialLine = (line: string) => {
-    console.log("Raw serial data:", line);
-    
-    let psiExtracted = false;
-    let currentExtracted = false;
-    
-    // Try to parse PSI data directly from the line
-    if (line.includes('Psi:')) {
-      const match = line.match(/Psi:\s*([\d.]+)/i);
-      if (match) {
-        const psi = parseFloat(match[1]);
-        if (!isNaN(psi)) {
-          console.log(`✅ Found PSI value: ${psi} PSIG`);
-          setCurrentPsi(psi);
-          currentPsiRef.current = psi;
-          calculateAvgPsi(psi);
-          psiExtracted = true;
-        } else {
-          console.log(`❌ Failed to parse PSI number from: "${match[1]}"`);
-        }
-      } else {
-        console.log(`❌ Failed to extract PSI value from line: "${line}"`);
-      }
-    }
-    
-    // Extract current data
-    if (line.includes('Current:')) {
-      const match = line.match(/Current:\s*([\d.-]+)/i);
-      if (match) {
-        const current = parseFloat(match[1]);
-        if (!isNaN(current)) {
-          console.log(`✅ Found current value: ${current} mA`);
-          // Use current for weight display
-          setCurrentWeight(current);
-          currentWeightRef.current = current;
-          currentExtracted = true;
-          
-          // Calculate PSI from current if we didn't already extract a PSI value
-          if (!psiExtracted) {
-            let calculatedPsi = ((62.50 * current) + (-250.0)) - 5;
-            calculatedPsi = Math.max(0, calculatedPsi);
-            console.log(`📊 Calculated PSI from current: ${calculatedPsi.toFixed(2)} PSIG`);
-            setCurrentPsi(calculatedPsi);
-            currentPsiRef.current = calculatedPsi;
-            calculateAvgPsi(calculatedPsi);
-          }
-        } else {
-          console.log(`❌ Failed to parse current number from: "${match[1]}"`);
-        }
-      } else {
-        console.log(`❌ Failed to extract current from line: "${line}"`);
-      }
-    }
-    
-    // Process weight data for compatibility
-    if (line.includes('Weight:')) {
-      const match = line.match(/Weight:\s*([\d.]+)/i);
-      if (match) {
-        const weight = parseFloat(match[1]);
-        if (!isNaN(weight)) {
-          setCurrentWeight(weight);
-          currentWeightRef.current = weight;
-          console.log(`✅ Found weight value: ${weight} g`);
-        }
-      }
-    }
-    
-    // Log what we're storing for debugging
-    console.log(`Current state values: Weight=${currentWeightRef.current}g, PSI=${currentPsiRef.current} PSIG`);
-  };
-
   const startReading = async (selectedPort: SerialPort) => {
-    if (!selectedPort.readable) {
-      setError('Port is not readable');
-      setIsConnected(false);
-      return;
-    }
-
+    if (!selectedPort.readable) { setError('Port not readable'); return; }
     const reader = selectedPort.readable.getReader();
     let buffer = '';
-    let retryCount = 0;
-    const MAX_RETRIES = 3;
+    let retries = 0;
 
     try {
       while (true) {
         try {
           const { value, done } = await reader.read();
-          if (done) {
-            console.log('Reader done');
-            break;
-          }
-
-          // Reset retry count on successful read
-          retryCount = 0;
-
-          const chunk = new TextDecoder().decode(value);
-          buffer += chunk;
-
+          if (done) break;
+          retries = 0;
+          buffer += new TextDecoder().decode(value);
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
-
           for (const line of lines) {
-            if (line.trim()) {
-              processSerialLine(line.trim());
-            }
+            if (line.trim()) processSerialLine(line.trim());
           }
-        } catch (readError) {
-  console.error('Read operation error:', readError);
-  
-  // Handle break signal (Arduino reset or disconnect)
-  if (readError.name === 'BreakError') {
-    console.log('Break signal received — Arduino may have reset. Waiting to recover...');
-    await new Promise(resolve => setTimeout(resolve, 1000)); // wait 1 second
-    continue; // try to keep reading
-  }
-  
-  // Your existing FramingError handler
-  if (readError.name === 'FramingError' && retryCount < MAX_RETRIES) {
-    console.log(`Retrying after framing error (${retryCount + 1}/${MAX_RETRIES})...`);
-    retryCount++;
-    await new Promise(resolve => setTimeout(resolve, 500));
-    continue;
-  }
-  
-  throw readError;
-}
-      }
-    } catch (err) {
-      console.error('Serial read error:', err);
-      setError(`Read error: ${err.name}: ${err.message}`);
-      
-      // Handle disconnection
-      setIsConnected(false);
-      if (isRecording) {
-        handleToggleRecording(); // Stop recording if active
-      }
-      
-      // Clean up
-      try {
-        reader.releaseLock();
-      } catch (e) {
-        console.error('Error releasing lock:', e);
-      }
-      
-      // Attempt reconnection
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-      }
-      reconnectTimeoutRef.current = setTimeout(() => {
-        if (port) {
-          console.log('Attempting to reconnect...');
-          // In Web Serial API, we need to get a new port rather than reuse the old one
-          setPort(null);
-          handlePortConnection();
+        } catch (readErr: any) {
+          if (readErr.name === 'BreakError') {
+            await new Promise(r => setTimeout(r, 1000));
+            continue;
+          }
+          if (readErr.name === 'FramingError' && retries < 3) {
+            retries++;
+            await new Promise(r => setTimeout(r, 500));
+            continue;
+          }
+          throw readErr;
         }
+      }
+    } catch (err: any) {
+      setError(`Read error: ${err.name}: ${err.message}`);
+      setIsConnected(false);
+      try { reader.releaseLock(); } catch (_) {}
+      reconnectTimeout.current = setTimeout(() => {
+        setPort(null);
+        handlePortConnection();
       }, 3000);
-      
       return;
     } finally {
       reader.releaseLock();
     }
   };
 
-  const sendCommand = async (command: string) => {
+  const sendCommand = async (cmd: string) => {
     if (!port?.writable) return;
-    
     const writer = port.writable.getWriter();
-    try {
-      await writer.write(new TextEncoder().encode(command));
-    } catch (err) {
-      setError('Command failed: ' + (err as Error).message);
-    } finally {
-      writer.releaseLock();
-    }
+    try { await writer.write(new TextEncoder().encode(cmd)); }
+    catch (err) { setError('Command failed: ' + (err as Error).message); }
+    finally { writer.releaseLock(); }
   };
 
-  const handleTare = async () => await sendCommand('t');
-  const handleCalibrate = async () => await sendCommand('c');
+  // ── Commands ──────────────────────────────────────────────────────────────
+  const handleTare        = () => sendCommand('t\n');   // horizontal (single-scale code)
+  const handleTareZ0      = () => sendCommand('t0\n');
+  const handleTareZ1      = () => sendCommand('t1\n');
+  const handleCalibrate   = () => sendCommand('c\n');   // horizontal
+  const handleCalibrateZ0 = () => sendCommand('c0\n');
+  const handleCalibrateZ1 = () => sendCommand('c1\n');
 
+  // ── Recording toggle ──────────────────────────────────────────────────────
   const handleToggleRecording = () => {
     if (!isRecording) {
-      // Start recording
-      console.log('=== Starting recording session ===');
       startTimeRef.current = Date.now();
       recordedDataRef.current = [];
       setSerialData([]);
-      currentWeightRef.current = currentWeight;
-      avgWeightRef.current = avgWeight;
-      currentPsiRef.current = currentPsi;
-      avgPsiRef.current = avgPsi;
       setElapsedTime(0);
     } else {
-      // Stop recording
-      console.log('=== Recording session ended ===');
-      if (recordedDataRef.current.length > 0) {
-        console.log(`Collected ${recordedDataRef.current.length} data points`);
-        const finalData = [...recordedDataRef.current];
-        setSerialData(finalData);
-      }
+      if (recordedDataRef.current.length > 0)
+        setSerialData([...recordedDataRef.current]);
       startTimeRef.current = null;
       setElapsedTime(0);
     }
-    setIsRecording(!isRecording);
+    setIsRecording(r => !r);
   };
 
+  // ── Export ────────────────────────────────────────────────────────────────
   const handleExport = () => {
-    if (recordedDataRef.current.length === 0) {
-      setError('No data available to export');
-      return;
-    }
+    if (recordedDataRef.current.length === 0) { setError('No data to export'); return; }
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
 
-    try {
-      const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-      
-      // Get data count for status message
-      const dataCount = recordedDataRef.current.length;
-      
-      // Now using 3 decimal places for timestamp (millisecond precision)
-      // 1. Export force/weight data
-      const forceRows = [
-        'Time (s),Weight (g),Average Weight (g)',
-        ...recordedDataRef.current.map(row => 
-          `${parseFloat(row.timestamp).toFixed(3)},${row.weight.toFixed(6)},${row.avgWeight.toFixed(6)}`
-        )
-      ];
+    const makeBlob = (rows: string[]) =>
+      new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
 
-      const forceBlob = new Blob([forceRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
-      const forceUrl = URL.createObjectURL(forceBlob);
-      const forceLink = document.createElement('a');
-      forceLink.setAttribute('href', forceUrl);
-      forceLink.setAttribute('download', `force_data_${timestamp}.csv`);
-      forceLink.style.display = 'none';
-      document.body.appendChild(forceLink);
-      
-      // 2. Export PSI data with improved precision
+    const download = (blob: Blob, name: string) => {
+      const url  = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url; link.download = name; link.style.display = 'none';
+      document.body.appendChild(link); link.click();
+      setTimeout(() => { document.body.removeChild(link); URL.revokeObjectURL(url); }, 200);
+    };
+
+    // Force / load cells CSV
+    const forceRows = [
+      'Time (s),Horiz Weight (lbs),Horiz Avg (lbs),Z-Cell0 (lbs),Z-Cell0 Avg (lbs),Z-Cell1 (lbs),Z-Cell1 Avg (lbs)',
+      ...recordedDataRef.current.map(r =>
+        [
+          parseFloat(r.timestamp).toFixed(3),
+          r.weight.toFixed(4),
+          r.avgWeight.toFixed(4),
+          r.zLoad0.toFixed(4),
+          r.avgZLoad0.toFixed(4),
+          r.zLoad1.toFixed(4),
+          r.avgZLoad1.toFixed(4),
+        ].join(',')
+      ),
+    ];
+    download(makeBlob(forceRows), `force_data_${ts}.csv`);
+
+    // Pressure CSV
+    setTimeout(() => {
       const psiRows = [
-        'Time (s),Pressure (PSIG),Average Pressure (PSIG)',
-        ...recordedDataRef.current.map(row => 
-          `${parseFloat(row.timestamp).toFixed(3)},${row.psi.toFixed(3)},${row.avgPsi.toFixed(3)}`
-        )
+        'Time (s),Pressure (PSIG),Avg Pressure (PSIG)',
+        ...recordedDataRef.current.map(r =>
+          `${parseFloat(r.timestamp).toFixed(3)},${r.psi.toFixed(3)},${r.avgPsi.toFixed(3)}`
+        ),
       ];
+      download(makeBlob(psiRows), `pressure_data_${ts}.csv`);
+    }, 100);
 
-      const psiBlob = new Blob([psiRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
-      const psiUrl = URL.createObjectURL(psiBlob);
-      const psiLink = document.createElement('a');
-      psiLink.setAttribute('href', psiUrl);
-      psiLink.setAttribute('download', `pressure_data_${timestamp}.csv`);
-      psiLink.style.display = 'none';
-      document.body.appendChild(psiLink);
-      
-      // First click the force download link
-      forceLink.click();
-      
-      // Set a small timeout to ensure downloads start in proper sequence
-      setTimeout(() => {
-        psiLink.click();
-        
-        // Clean up
-        document.body.removeChild(forceLink);
-        document.body.removeChild(psiLink);
-        URL.revokeObjectURL(forceUrl);
-        URL.revokeObjectURL(psiUrl);
-      }, 100);
-
-      console.log(`CSV export successful - ${dataCount} data points exported with millisecond precision`);
-      
-      // Update success message
-      setError(''); // Clear any previous errors
-      
-    } catch (err) {
-      console.error('Export error:', err);
-      setError('Failed to export data: ' + (err as Error).message);
-    }
+    // Temperature CSV
+    setTimeout(() => {
+      const tempRows = [
+        'Time (s),Sensor1 Hot (°C),Sensor1 Ambient (°C),Sensor2 Hot (°C),Sensor2 Ambient (°C),Sensor3 Hot (°C),Sensor3 Ambient (°C)',
+        ...recordedDataRef.current.map(r =>
+          [
+            parseFloat(r.timestamp).toFixed(3),
+            r.temp1.toFixed(2),
+            r.coldJunction1.toFixed(2),
+            r.temp2.toFixed(2),
+            r.coldJunction2.toFixed(2),
+            r.temp3.toFixed(2),
+            r.coldJunction3.toFixed(2),
+          ].join(',')
+        ),
+      ];
+      download(makeBlob(tempRows), `temperature_data_${ts}.csv`);
+    }, 200);
   };
 
-  const formatTime = (seconds: number): string => {
-    const mins = Math.floor(seconds / 60);
-    const secs = (seconds % 60).toFixed(1);
-    return `${mins.toString().padStart(2, '0')}:${secs.padStart(4, '0')}`;
-  };
-
-  // Clean up on unmount
+  // ── Cleanup ───────────────────────────────────────────────────────────────
   useEffect(() => {
     return () => {
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-      }
-      
-      // Properly close the port streams if they exist
+      if (reconnectTimeout.current) clearTimeout(reconnectTimeout.current);
       if (port) {
-        try {
-          // Close readable stream if it exists
-          if (port.readable) {
-            port.readable.cancel().catch(e => 
-              console.error('Error closing readable stream:', e)
-            );
-          }
-          
-          // Close writable stream if it exists  
-          if (port.writable) {
-            port.writable.abort().catch(e => 
-              console.error('Error closing writable stream:', e)
-            );
-          }
-        } catch (e) {
-          console.error('Error during port cleanup:', e);
-        }
+        port.readable?.cancel().catch(() => {});
+        port.writable?.abort().catch(() => {});
       }
     };
   }, [port]);
 
-  // Tab button style
-  const tabButtonStyle = (isActive: boolean) => `px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
-    isActive 
-      ? 'bg-blue-600 text-white' 
-      : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
-  }`;
+  const formatTime = (s: number) => {
+    const m   = Math.floor(s / 60);
+    const sec = (s % 60).toFixed(1);
+    return `${m.toString().padStart(2, '0')}:${sec.padStart(4, '0')}`;
+  };
+
+  const tabStyle = (active: boolean) =>
+    `px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+      active ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+    }`;
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-gray-50 to-gray-100 p-6">
       <div className="max-w-7xl mx-auto space-y-6">
+
+        {/* Header */}
         <div className="flex justify-between items-center bg-white p-6 rounded-xl shadow-lg">
           <h1 className="text-3xl font-bold text-gray-900">Sensor Dashboard</h1>
           <div className="text-xl font-semibold text-gray-600">
-            Time: {formatTime(elapsedTime)}
+            {formatTime(elapsedTime)}
           </div>
         </div>
 
-        {/* Stats section */}
-        <SensorStats 
+        {/* Stats */}
+        <SensorStats
           data={serialData}
           currentWeight={currentWeight}
           avgWeight={avgWeight}
+          currentZLoad0={currentZLoad0}
+          currentZLoad1={currentZLoad1}
           currentPsi={currentPsi}
           avgPsi={avgPsi}
+          currentTemp1={currentTemp1}
+          currentTemp2={currentTemp2}
+          currentTemp3={currentTemp3}
           isRecording={isRecording}
         />
 
-        {/* Controls section */}
+        {/* Controls */}
         <SensorControls
           isConnected={isConnected}
           isRecording={isRecording}
           onConnect={handlePortConnection}
           onTare={handleTare}
+          onTareZ0={handleTareZ0}
+          onTareZ1={handleTareZ1}
           onCalibrate={handleCalibrate}
+          onCalibrateZ0={handleCalibrateZ0}
+          onCalibrateZ1={handleCalibrateZ1}
           onToggleRecording={handleToggleRecording}
           onExport={handleExport}
           hasData={!isRecording && recordedDataRef.current.length > 0}
         />
 
-        {/* Graph tab controls */}
+        {/* Graphs */}
         <div className="bg-white p-4 rounded-xl shadow-lg">
           <div className="flex items-center justify-between mb-4">
             <h2 className="text-xl font-semibold text-gray-800">Data Visualization</h2>
             <div className="flex space-x-2">
-              <button 
-                className={tabButtonStyle(activeTab === 'force')}
-                onClick={() => setActiveTab('force')}
-              >
-                Force Only
-              </button>
-              <button 
-                className={tabButtonStyle(activeTab === 'pressure')}
-                onClick={() => setActiveTab('pressure')}
-              >
-                Pressure Only
-              </button>
-              <button 
-                className={tabButtonStyle(activeTab === 'both')}
-                onClick={() => setActiveTab('both')}
-              >
-                Both
-              </button>
+              <button className={tabStyle(activeTab === 'force')}       onClick={() => setActiveTab('force')}>Force Only</button>
+              <button className={tabStyle(activeTab === 'pressure')}    onClick={() => setActiveTab('pressure')}>Pressure Only</button>
+              <button className={tabStyle(activeTab === 'temperature')} onClick={() => setActiveTab('temperature')}>Temperature Only</button>
+              <button className={tabStyle(activeTab === 'both')}        onClick={() => setActiveTab('both')}>All</button>
             </div>
           </div>
-          
-          {/* Display the appropriate graph(s) based on the active tab */}
-          <div className="space-y-6">
-            {/* Force Graph */}
+
+          <div className="space-y-4">
             {(activeTab === 'force' || activeTab === 'both') && (
-              <div className="w-full bg-white rounded-xl shadow-lg overflow-hidden">
-                <SensorGraph 
-                  data={serialData}
-                  isRecording={isRecording}
-                  showPsi={false}
-                />
+              <>
+                {/* Horizontal load cell */}
+                <div className="bg-white border border-gray-100 rounded-xl shadow overflow-hidden">
+                  <SensorGraph
+                    data={serialData}
+                    isRecording={isRecording}
+                    weightKey="weight"
+                    avgWeightKey="avgWeight"
+                    title="Horizontal Load Cell"
+                    yLabel="Weight (lbs)"
+                    lineColor="#2563eb"
+                    avgLineColor="#16a34a"
+                  />
+                </div>
+                {/* Z-axis cell 0 */}
+                <div className="bg-white border border-gray-100 rounded-xl shadow overflow-hidden">
+                  <SensorGraph
+                    data={serialData}
+                    isRecording={isRecording}
+                    weightKey="zLoad0"
+                    avgWeightKey="avgZLoad0"
+                    title="Z-Axis Load Cell 0"
+                    yLabel="Weight (lbs)"
+                    lineColor="#9333ea"
+                    avgLineColor="#c084fc"
+                  />
+                </div>
+                {/* Z-axis cell 1 */}
+                <div className="bg-white border border-gray-100 rounded-xl shadow overflow-hidden">
+                  <SensorGraph
+                    data={serialData}
+                    isRecording={isRecording}
+                    weightKey="zLoad1"
+                    avgWeightKey="avgZLoad1"
+                    title="Z-Axis Load Cell 1"
+                    yLabel="Weight (lbs)"
+                    lineColor="#dc2626"
+                    avgLineColor="#f87171"
+                  />
+                </div>
+              </>
+            )}
+
+            {(activeTab === 'pressure' || activeTab === 'both') && (
+              <div className="bg-white border border-gray-100 rounded-xl shadow overflow-hidden">
+                <PsiGraph data={serialData} isRecording={isRecording} />
               </div>
             )}
-            
-            {/* PSI Graph */}
-            {(activeTab === 'pressure' || activeTab === 'both') && (
-              <div className="w-full bg-white rounded-xl shadow-lg overflow-hidden">
-                <PsiGraph 
-                  data={serialData}
-                  isRecording={isRecording}
-                />
+
+            {(activeTab === 'temperature' || activeTab === 'both') && (
+              <div className="bg-white border border-gray-100 rounded-xl shadow overflow-hidden">
+                <TemperatureGraph data={serialData} isRecording={isRecording} />
               </div>
             )}
           </div>
         </div>
 
-        {/* Debug Info */}
-        <details className="bg-white p-4 rounded-xl shadow-lg" open>
-          <summary className="font-semibold text-gray-700 cursor-pointer">
-            PSI Debug Information
-          </summary>
-          <div className="mt-4">
-            <div className="grid grid-cols-2 md:grid-cols-3 gap-4 text-sm mb-4">
-              <div>
-                <span className="font-medium">Current PSI:</span> {currentPsi.toFixed(3)} PSIG
-              </div>
-              <div>
-                <span className="font-medium">Average PSI:</span> {avgPsi.toFixed(3)} PSIG
-              </div>
-              <div>
-                <span className="font-medium">PSI Buffer Size:</span> {psiReadingsRef.current.length}
-              </div>
-              <div>
-                <span className="font-medium">Current (mA):</span> {currentWeight.toFixed(6)} mA
-              </div>
-              <div>
-                <span className="font-medium">Calculated PSI:</span> {((62.50 * currentWeight) + (-250.0) - 5).toFixed(3)} PSIG
-              </div>
-              <div>
-                <span className="font-medium">Data Points:</span> {serialData.length}
-              </div>
-            </div>
-            
-            <div className="mb-4">
-              <div className="font-medium mb-1">Last 5 data points:</div>
-              <div className="text-xs bg-gray-50 p-2 rounded overflow-x-auto">
-                <pre>
-                  {JSON.stringify(
-                    serialData.slice(-5).map(d => ({
-                      time: d.timestamp,
-                      current: d.weight.toFixed(6),
-                      psi: d.psi.toFixed(2),
-                      avgPsi: d.avgPsi.toFixed(2)
-                    })), 
-                    null, 2
-                  )}
-                </pre>
-              </div>
-            </div>
-            
-            <div>
-              <div className="font-medium mb-1">Arduino PSI Formula:</div>
-              <div className="text-xs bg-gray-50 p-2 rounded font-mono">
-                PSI = ((62.50 * current_mA) + (-250.0)) - 5
-              </div>
-            </div>
-          </div>
-        </details>
-
+        {/* Error banner */}
         {error && (
           <div className="bg-red-50 border-l-4 border-red-400 p-4 rounded-lg">
-            <div className="flex">
-              <div className="ml-3">
-                <p className="text-sm text-red-700">{error}</p>
-              </div>
-            </div>
+            <p className="text-sm text-red-700">{error}</p>
           </div>
         )}
-        
-        {/* Export info notification */}
+
+        {/* Export notice */}
         {!isRecording && recordedDataRef.current.length > 0 && (
           <div className="bg-blue-50 border-l-4 border-blue-400 p-4 rounded-lg">
-            <div className="flex">
-              <div className="ml-3">
-                <p className="text-sm text-blue-700">
-                  <span className="font-medium">Export Info:</span> Clicking the Export button will download two separate CSV files - one for force data and one for pressure data.
-                </p>
-              </div>
-            </div>
+            <p className="text-sm text-blue-700">
+              <span className="font-medium">Export Info:</span> Two CSV files will download — one with all three load cells, one with pressure data.
+            </p>
           </div>
         )}
       </div>
