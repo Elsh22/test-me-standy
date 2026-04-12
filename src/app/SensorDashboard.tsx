@@ -1,5 +1,5 @@
 "use client"
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import type { SensorData } from '../types/sensor';
 import SensorControls from './SensorControls';
 import SensorStats from './SensorStats';
@@ -14,6 +14,11 @@ const LiveSensorDashboard = () => {
   const [error, setError]               = useState('');
   const [port, setPort]                 = useState<SerialPort | null>(null);
   const [elapsedTime, setElapsedTime]   = useState(0);
+
+  // ── Raw serial log (for the debug monitor) ───────────────────────────────
+  const [rawLog, setRawLog]         = useState<string[]>([]);
+  const rawLogRef                   = useRef<string[]>([]);
+  const RAW_LOG_SIZE                = 40;
 
   // ── Horizontal load cell ──────────────────────────────────────────────────
   const [currentWeight, setCurrentWeight] = useState(0);
@@ -34,15 +39,15 @@ const LiveSensorDashboard = () => {
   // ── Pressure sensor ───────────────────────────────────────────────────────
   const [currentPsi, setCurrentPsi] = useState(0);
   const [avgPsi,     setAvgPsi]     = useState(0);
-  const currentPsiRef = useRef(0);
-  const avgPsiRef     = useRef(0);
+  const currentPsiRef  = useRef(0);
+  const avgPsiRef      = useRef(0);
   const psiReadingsRef = useRef<number[]>([]);
   const PSI_WINDOW_SIZE = 10;
 
   // ── Thermocouples ─────────────────────────────────────────────────────────
-  const [currentTemp1, setCurrentTemp1] = useState(0);
-  const [currentTemp2, setCurrentTemp2] = useState(0);
-  const [currentTemp3, setCurrentTemp3] = useState(0);
+  const [currentTemp1, setCurrentTemp1]   = useState(0);
+  const [currentTemp2, setCurrentTemp2]   = useState(0);
+  const [currentTemp3, setCurrentTemp3]   = useState(0);
   const [coldJunction1, setColdJunction1] = useState(0);
   const [coldJunction2, setColdJunction2] = useState(0);
   const [coldJunction3, setColdJunction3] = useState(0);
@@ -54,16 +59,16 @@ const LiveSensorDashboard = () => {
   const cold3Ref = useRef(0);
 
   // ── Recording ─────────────────────────────────────────────────────────────
-  const startTimeRef      = useRef<number | null>(null);
-  const recordedDataRef   = useRef<SensorData[]>([]);
-  const timeIntervalRef   = useRef<NodeJS.Timeout | null>(null);
-  const reconnectTimeout  = useRef<NodeJS.Timeout | null>(null);
+  const startTimeRef     = useRef<number | null>(null);
+  const recordedDataRef  = useRef<SensorData[]>([]);
+  const timeIntervalRef  = useRef<NodeJS.Timeout | null>(null);
+  const reconnectTimeout = useRef<NodeJS.Timeout | null>(null);
 
   // ── Tab ───────────────────────────────────────────────────────────────────
   const [activeTab, setActiveTab] = useState<'force' | 'pressure' | 'temperature' | 'both'>('both');
 
   // ── PSI average ───────────────────────────────────────────────────────────
-  const calculateAvgPsi = (newPsi: number) => {
+  const calculateAvgPsi = useCallback((newPsi: number) => {
     psiReadingsRef.current.push(newPsi);
     if (psiReadingsRef.current.length > PSI_WINDOW_SIZE)
       psiReadingsRef.current.shift();
@@ -71,7 +76,110 @@ const LiveSensorDashboard = () => {
     setAvgPsi(avg);
     avgPsiRef.current = avg;
     return avg;
-  };
+  }, []);
+
+  // ── Parse incoming serial lines ───────────────────────────────────────────
+  // useCallback + stable refs means this function never goes stale inside the
+  // startReading loop, even across React re-renders.
+  const processSerialLine = useCallback((line: string) => {
+
+    // ── Append to raw monitor ─────────────────────────────────────────────
+    rawLogRef.current = [line, ...rawLogRef.current].slice(0, RAW_LOG_SIZE);
+
+    // ── Horizontal load cell (LoadCellCode.ino — unchanged) ───────────────
+    // Format:  "Current Weight: 1.23"
+    if (line.includes('Current Weight:')) {
+      const m = line.match(/Current Weight:\s*([\d.-]+)/i);
+      if (m) {
+        const v = parseFloat(m[1]);
+        if (!isNaN(v)) { setCurrentWeight(v); currentWeightRef.current = v; }
+      }
+    }
+    // Format:  "\tAvgWeight: 1.22"
+    if (line.includes('AvgWeight:')) {
+      const m = line.match(/AvgWeight:\s*([\d.-]+)/i);
+      if (m) {
+        const v = parseFloat(m[1]);
+        if (!isNaN(v)) { setAvgWeight(v); avgWeightRef.current = v; }
+      }
+    }
+
+    // ── Z-axis load cells (Zaxisloadcells25lbs.ino) ───────────────────────
+    // Format:  "ZL0:1.23:1.20"   or   "ZL1:4.56:4.50"
+    // Also accepts legacy format with spaces/pipes for backwards compatibility.
+    const zMatch =
+      line.match(/^ZL([01]):([\d.-]+):([\d.-]+)/) ||           // new clean format
+      line.match(/ZLoad([01]):\s*Raw:\s*([\d.-]+).*?Avg:\s*([\d.-]+)/i); // old format
+    if (zMatch) {
+      const idx = parseInt(zMatch[1]);
+      const raw = parseFloat(zMatch[2]);
+      const avg = parseFloat(zMatch[3]);
+      if (!isNaN(raw) && !isNaN(avg)) {
+        if (idx === 0) {
+          setCurrentZLoad0(raw); zLoad0Ref.current = raw;
+          setAvgZLoad0(avg);     avgZLoad0Ref.current = avg;
+        } else {
+          setCurrentZLoad1(raw); zLoad1Ref.current = raw;
+          setAvgZLoad1(avg);     avgZLoad1Ref.current = avg;
+        }
+      }
+    }
+
+    // ── Thermocouples (temperature.ino) ───────────────────────────────────
+    // Format:  "Sensor 1  Hot: 25.50 C  |  Cold junction: 23.10 C"
+    const tempMatch = line.match(/Sensor\s+(\d+)\s+Hot:\s*([\d.-]+)\s*C.*Cold junction:\s*([\d.-]+)\s*C/i);
+    if (tempMatch) {
+      const idx  = parseInt(tempMatch[1]);
+      const hot  = parseFloat(tempMatch[2]);
+      const cold = parseFloat(tempMatch[3]);
+      if (!isNaN(hot) && !isNaN(cold)) {
+        if (idx === 1) { setCurrentTemp1(hot); temp1Ref.current = hot; setColdJunction1(cold); cold1Ref.current = cold; }
+        if (idx === 2) { setCurrentTemp2(hot); temp2Ref.current = hot; setColdJunction2(cold); cold2Ref.current = cold; }
+        if (idx === 3) { setCurrentTemp3(hot); temp3Ref.current = hot; setColdJunction3(cold); cold3Ref.current = cold; }
+      }
+    }
+
+    // ── Pressure sensor ───────────────────────────────────────────────────
+    // Format A (direct): "Psi: 12.34"
+    if (line.includes('Psi:')) {
+      const m = line.match(/Psi:\s*([\d.-]+)/i);
+      if (m) {
+        const v = parseFloat(m[1]);
+        if (!isNaN(v)) { setCurrentPsi(v); currentPsiRef.current = v; calculateAvgPsi(v); }
+      }
+    }
+    // Format B (derived from current): "Current: 4.12"
+    // Note: only match lines that start with "Current:" not "Current Weight:"
+    else if (/^\s*Current:\s*/i.test(line)) {
+      const m = line.match(/Current:\s*([\d.-]+)/i);
+      if (m) {
+        const current = parseFloat(m[1]);
+        if (!isNaN(current)) {
+          const psi = Math.max(0, (62.50 * current) - 255);
+          setCurrentPsi(psi); currentPsiRef.current = psi;
+          calculateAvgPsi(psi);
+        }
+      }
+    }
+  }, [calculateAvgPsi]);
+
+  // ── Keep a ref to processSerialLine that is always current ───────────────
+  // startReading runs in an infinite async loop and captures its closure
+  // at call time. Storing the parser in a ref and calling processSerialLineRef.current()
+  // inside the loop guarantees we always invoke the latest version of the
+  // parser even after React re-renders update it.
+  const processSerialLineRef = useRef(processSerialLine);
+  useEffect(() => {
+    processSerialLineRef.current = processSerialLine;
+  }, [processSerialLine]);
+
+  // ── Sync raw log to state at 4 Hz (enough to read, not enough to thrash) ─
+  useEffect(() => {
+    const id = setInterval(() => {
+      setRawLog([...rawLogRef.current]);
+    }, 250);
+    return () => clearInterval(id);
+  }, []);
 
   // ── Recording interval ────────────────────────────────────────────────────
   useEffect(() => {
@@ -87,19 +195,19 @@ const LiveSensorDashboard = () => {
         tick++;
 
         const point: SensorData = {
-          timestamp:  t.toFixed(3),
-          currentTime: t.toFixed(3),
-          weight:     currentWeightRef.current,
-          avgWeight:  avgWeightRef.current,
-          zLoad0:     zLoad0Ref.current,
-          avgZLoad0:  avgZLoad0Ref.current,
-          zLoad1:     zLoad1Ref.current,
-          avgZLoad1:  avgZLoad1Ref.current,
-          psi:        currentPsiRef.current,
-          avgPsi:     avgPsiRef.current,
-          temp1:      temp1Ref.current,
-          temp2:      temp2Ref.current,
-          temp3:      temp3Ref.current,
+          timestamp:     t.toFixed(3),
+          currentTime:   t.toFixed(3),
+          weight:        currentWeightRef.current,
+          avgWeight:     avgWeightRef.current,
+          zLoad0:        zLoad0Ref.current,
+          avgZLoad0:     avgZLoad0Ref.current,
+          zLoad1:        zLoad1Ref.current,
+          avgZLoad1:     avgZLoad1Ref.current,
+          psi:           currentPsiRef.current,
+          avgPsi:        avgPsiRef.current,
+          temp1:         temp1Ref.current,
+          temp2:         temp2Ref.current,
+          temp3:         temp3Ref.current,
           coldJunction1: cold1Ref.current,
           coldJunction2: cold2Ref.current,
           coldJunction3: cold3Ref.current,
@@ -118,82 +226,6 @@ const LiveSensorDashboard = () => {
       if (timeIntervalRef.current) clearInterval(timeIntervalRef.current);
     };
   }, [isConnected, isRecording]);
-
-  // ── Parse incoming serial lines ───────────────────────────────────────────
-  const processSerialLine = (line: string) => {
-    // --- Horizontal load cell ---
-    // "Current Weight: 1.23"
-    if (line.includes('Current Weight:')) {
-      const m = line.match(/Current Weight:\s*([\d.-]+)/i);
-      if (m) {
-        const v = parseFloat(m[1]);
-        if (!isNaN(v)) { setCurrentWeight(v); currentWeightRef.current = v; }
-      }
-    }
-    // "\tAvgWeight: 1.22"
-    if (line.includes('AvgWeight:')) {
-      const m = line.match(/AvgWeight:\s*([\d.-]+)/i);
-      if (m) {
-        const v = parseFloat(m[1]);
-        if (!isNaN(v)) { setAvgWeight(v); avgWeightRef.current = v; }
-      }
-    }
-
-    // --- Z-axis load cells ---
-    // "ZLoad0: Raw: 1.23 | Avg: 1.20"
-    // "ZLoad1: Raw: 4.56 | Avg: 4.50"
-    const zMatch = line.match(/ZLoad([01]):\s*Raw:\s*([\d.-]+)\s*\|\s*Avg:\s*([\d.-]+)/i);
-    if (zMatch) {
-      const idx = parseInt(zMatch[1]);
-      const raw = parseFloat(zMatch[2]);
-      const avg = parseFloat(zMatch[3]);
-      if (!isNaN(raw) && !isNaN(avg)) {
-        if (idx === 0) {
-          setCurrentZLoad0(raw); zLoad0Ref.current = raw;
-          setAvgZLoad0(avg);     avgZLoad0Ref.current = avg;
-        } else {
-          setCurrentZLoad1(raw); zLoad1Ref.current = raw;
-          setAvgZLoad1(avg);     avgZLoad1Ref.current = avg;
-        }
-      }
-    }
-
-    // --- Thermocouples ---
-    // "Sensor 1  Hot: 25.50 C  |  Cold junction: 23.10 C"
-    const tempMatch = line.match(/Sensor\s+(\d+)\s+Hot:\s*([\d.-]+)\s*C\s*\|\s*Cold junction:\s*([\d.-]+)\s*C/i);
-    if (tempMatch) {
-      const idx  = parseInt(tempMatch[1]);
-      const hot  = parseFloat(tempMatch[2]);
-      const cold = parseFloat(tempMatch[3]);
-      if (!isNaN(hot) && !isNaN(cold)) {
-        if (idx === 1) { setCurrentTemp1(hot); temp1Ref.current = hot; setColdJunction1(cold); cold1Ref.current = cold; }
-        if (idx === 2) { setCurrentTemp2(hot); temp2Ref.current = hot; setColdJunction2(cold); cold2Ref.current = cold; }
-        if (idx === 3) { setCurrentTemp3(hot); temp3Ref.current = hot; setColdJunction3(cold); cold3Ref.current = cold; }
-      }
-    }
-
-    // --- Pressure sensor (current → PSI) ---
-    if (line.includes('Psi:')) {
-      const m = line.match(/Psi:\s*([\d.-]+)/i);
-      if (m) {
-        const v = parseFloat(m[1]);
-        if (!isNaN(v)) {
-          setCurrentPsi(v); currentPsiRef.current = v;
-          calculateAvgPsi(v);
-        }
-      }
-    } else if (line.includes('Current:')) {
-      const m = line.match(/Current:\s*([\d.-]+)/i);
-      if (m) {
-        const current = parseFloat(m[1]);
-        if (!isNaN(current)) {
-          const psi = Math.max(0, (62.50 * current) - 255);
-          setCurrentPsi(psi); currentPsiRef.current = psi;
-          calculateAvgPsi(psi);
-        }
-      }
-    }
-  };
 
   // ── Serial connection ─────────────────────────────────────────────────────
   const handlePortConnection = async () => {
@@ -226,7 +258,11 @@ const LiveSensorDashboard = () => {
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
           for (const line of lines) {
-            if (line.trim()) processSerialLine(line.trim());
+            const trimmed = line.trim();
+            if (trimmed) {
+              // Always call via ref so we never use a stale closure
+              processSerialLineRef.current(trimmed);
+            }
           }
         } catch (readErr: any) {
           if (readErr.name === 'BreakError') {
@@ -264,10 +300,10 @@ const LiveSensorDashboard = () => {
   };
 
   // ── Commands ──────────────────────────────────────────────────────────────
-  const handleTare        = () => sendCommand('t\n');   // horizontal (single-scale code)
+  const handleTare        = () => sendCommand('t\n');
   const handleTareZ0      = () => sendCommand('t0\n');
   const handleTareZ1      = () => sendCommand('t1\n');
-  const handleCalibrate   = () => sendCommand('c\n');   // horizontal
+  const handleCalibrate   = () => sendCommand('c\n');
   const handleCalibrateZ0 = () => sendCommand('c0\n');
   const handleCalibrateZ1 = () => sendCommand('c1\n');
 
@@ -303,7 +339,7 @@ const LiveSensorDashboard = () => {
       setTimeout(() => { document.body.removeChild(link); URL.revokeObjectURL(url); }, 200);
     };
 
-    // Force / load cells CSV
+    // Force / all load cells CSV
     const forceRows = [
       'Time (s),Horiz Weight (lbs),Horiz Avg (lbs),Z-Cell0 (lbs),Z-Cell0 Avg (lbs),Z-Cell1 (lbs),Z-Cell1 Avg (lbs)',
       ...recordedDataRef.current.map(r =>
@@ -334,7 +370,7 @@ const LiveSensorDashboard = () => {
     // Temperature CSV
     setTimeout(() => {
       const tempRows = [
-        'Time (s),Sensor1 Hot (°C),Sensor1 Ambient (°C),Sensor2 Hot (°C),Sensor2 Ambient (°C),Sensor3 Hot (°C),Sensor3 Ambient (°C)',
+        'Time (s),Sensor1 Hot (C),Sensor1 Ambient (C),Sensor2 Hot (C),Sensor2 Ambient (C),Sensor3 Hot (C),Sensor3 Ambient (C)',
         ...recordedDataRef.current.map(r =>
           [
             parseFloat(r.timestamp).toFixed(3),
@@ -373,6 +409,16 @@ const LiveSensorDashboard = () => {
       active ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
     }`;
 
+  // ── Classify lines for the monitor color coding ───────────────────────────
+  const lineColor = (line: string) => {
+    if (/^ZL[01]:/i.test(line))             return 'text-purple-400'; // Z-axis
+    if (/Current Weight:/i.test(line))       return 'text-blue-400';  // horizontal
+    if (/AvgWeight:/i.test(line))            return 'text-blue-300';
+    if (/Psi:|Current:/i.test(line))         return 'text-red-400';   // pressure
+    if (/Sensor\s+\d+\s+Hot:/i.test(line))  return 'text-yellow-400'; // temperature
+    return 'text-gray-400';
+  };
+
   return (
     <div className="min-h-screen bg-gradient-to-br from-gray-50 to-gray-100 p-6">
       <div className="max-w-7xl mx-auto space-y-6">
@@ -380,9 +426,7 @@ const LiveSensorDashboard = () => {
         {/* Header */}
         <div className="flex justify-between items-center bg-white p-6 rounded-xl shadow-lg">
           <h1 className="text-3xl font-bold text-gray-900">Sensor Dashboard</h1>
-          <div className="text-xl font-semibold text-gray-600">
-            {formatTime(elapsedTime)}
-          </div>
+          <div className="text-xl font-semibold text-gray-600">{formatTime(elapsedTime)}</div>
         </div>
 
         {/* Stats */}
@@ -416,6 +460,31 @@ const LiveSensorDashboard = () => {
           hasData={!isRecording && recordedDataRef.current.length > 0}
         />
 
+        {/* ── Raw Serial Monitor ─────────────────────────────────────────── */}
+        {/* This panel lets you verify what data is actually arriving from    */}
+        {/* the XBee receiver. Color key:                                     */}
+        {/*   blue   = horizontal load cell                                   */}
+        {/*   purple = Z-axis load cells                                      */}
+        {/*   red    = pressure                                                */}
+        {/*   yellow = temperature                                             */}
+        <details className="bg-gray-900 rounded-xl shadow-lg">
+          <summary className="text-gray-300 font-mono text-sm p-4 cursor-pointer select-none">
+            📡 Raw Serial Monitor — {rawLog.length} lines
+            <span className="ml-4 text-xs text-gray-500">
+              blue=horiz · purple=Z-axis · red=pressure · yellow=temp
+            </span>
+          </summary>
+          <div className="px-4 pb-4 h-48 overflow-y-auto font-mono text-xs space-y-0.5">
+            {rawLog.length === 0 ? (
+              <p className="text-gray-600 italic">No data yet — connect to a sensor.</p>
+            ) : (
+              rawLog.map((line, i) => (
+                <div key={i} className={lineColor(line)}>{line}</div>
+              ))
+            )}
+          </div>
+        </details>
+
         {/* Graphs */}
         <div className="bg-white p-4 rounded-xl shadow-lg">
           <div className="flex items-center justify-between mb-4">
@@ -431,43 +500,28 @@ const LiveSensorDashboard = () => {
           <div className="space-y-4">
             {(activeTab === 'force' || activeTab === 'both') && (
               <>
-                {/* Horizontal load cell */}
                 <div className="bg-white border border-gray-100 rounded-xl shadow overflow-hidden">
                   <SensorGraph
-                    data={serialData}
-                    isRecording={isRecording}
-                    weightKey="weight"
-                    avgWeightKey="avgWeight"
+                    data={serialData} isRecording={isRecording}
+                    weightKey="weight" avgWeightKey="avgWeight"
                     title="Horizontal Load Cell"
-                    yLabel="Weight (lbs)"
-                    lineColor="#2563eb"
-                    avgLineColor="#16a34a"
+                    yLabel="Weight (lbs)" lineColor="#2563eb" avgLineColor="#16a34a"
                   />
                 </div>
-                {/* Z-axis cell 0 */}
                 <div className="bg-white border border-gray-100 rounded-xl shadow overflow-hidden">
                   <SensorGraph
-                    data={serialData}
-                    isRecording={isRecording}
-                    weightKey="zLoad0"
-                    avgWeightKey="avgZLoad0"
+                    data={serialData} isRecording={isRecording}
+                    weightKey="zLoad0" avgWeightKey="avgZLoad0"
                     title="Z-Axis Load Cell 0"
-                    yLabel="Weight (lbs)"
-                    lineColor="#9333ea"
-                    avgLineColor="#c084fc"
+                    yLabel="Weight (lbs)" lineColor="#9333ea" avgLineColor="#c084fc"
                   />
                 </div>
-                {/* Z-axis cell 1 */}
                 <div className="bg-white border border-gray-100 rounded-xl shadow overflow-hidden">
                   <SensorGraph
-                    data={serialData}
-                    isRecording={isRecording}
-                    weightKey="zLoad1"
-                    avgWeightKey="avgZLoad1"
+                    data={serialData} isRecording={isRecording}
+                    weightKey="zLoad1" avgWeightKey="avgZLoad1"
                     title="Z-Axis Load Cell 1"
-                    yLabel="Weight (lbs)"
-                    lineColor="#dc2626"
-                    avgLineColor="#f87171"
+                    yLabel="Weight (lbs)" lineColor="#dc2626" avgLineColor="#f87171"
                   />
                 </div>
               </>
@@ -498,7 +552,7 @@ const LiveSensorDashboard = () => {
         {!isRecording && recordedDataRef.current.length > 0 && (
           <div className="bg-blue-50 border-l-4 border-blue-400 p-4 rounded-lg">
             <p className="text-sm text-blue-700">
-              <span className="font-medium">Export Info:</span> Two CSV files will download — one with all three load cells, one with pressure data.
+              <span className="font-medium">Export Info:</span> Three CSV files will download — force (all 3 load cells), pressure, and temperature.
             </p>
           </div>
         )}
